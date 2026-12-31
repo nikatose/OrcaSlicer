@@ -20,30 +20,62 @@ jobs:
           repository: nikatose/OrcaSlicer
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/metadata-app
-      - name: Install private display dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y xvfb openbox xdotool libgl1-mesa-dri
-      - name: Exercise real metadata editor and save/reopen
-        shell: bash
+      - name: Extract AppImage as upstream MCP sweep does
+        working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          repo="$GITHUB_WORKSPACE"
           app="$RUNNER_TEMP/metadata-app/OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.6.0-dev.AppImage"
           test -f "$app"
           chmod +x "$app"
+          "$app" --appimage-extract >/dev/null
+          test -x squashfs-root/AppRun
+          echo "ORCA_BIN=$PWD/squashfs-root/AppRun" >> "$GITHUB_ENV"
+      - name: Install upstream MCP sweep host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox xdotool dbus libopengl0 libgl1 libegl1 libgl1-mesa-dri libwebkit2gtk-4.1-0
+      # Match OrcaSlicer's official MCP sweep configuration on this disposable hosted runner.
+      - name: Configure hosted WebKitGTK runtime
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Exercise real metadata editor and save/reopen
+        shell: bash
+        run: |
+          dbus-run-session -- bash <<'SH'
+          set -euo pipefail
+          repo="$GITHUB_WORKSPACE"
+          app="$ORCA_BIN"
+          test -x "$app"
           work="$RUNNER_TEMP/metadata-test"
           mkdir -p "$work/home" "$work/config"
           export HOME="$work/home"
           export XDG_CONFIG_HOME="$work/config"
           export ORCA_MCP_SESSION="$work/session.json"
-          export APPIMAGE_EXTRACT_AND_RUN=1
           export LIBGL_ALWAYS_SOFTWARE=1
           export PYTHONPATH="$repo/tools/mcp"
           export ORCA_METADATA_TEST_DIR="$work"
           cd "$work"
           trap 'python "$repo/tools/mcp/orca_mcp.py" stop >/dev/null 2>&1 || true' EXIT
-          python "$repo/tools/mcp/orca_mcp.py" launch --xvfb --bin "$app" --datadir "$work/data" --timeout 180 >/dev/null
+          if ! python "$repo/tools/mcp/orca_mcp.py" launch --xvfb --bin "$app" --datadir "$work/data" --timeout 180 >/dev/null; then
+            # Print only recognized diagnostic classes, never the app/session logs or token.
+            python - <<'DIAG'
+          from pathlib import Path
+          import os, re
+          for name in ("mcp-launch.log", "mcp-display.log"):
+              file = Path(os.environ["ORCA_METADATA_TEST_DIR"]) / "data" / name
+              if not file.exists():
+                  print(f"{name}: absent")
+                  continue
+              log = file.read_text(errors="replace")
+              print(f"{name}: {len(log)} characters")
+              for lib in sorted(set(re.findall(r"error while loading shared libraries: ([A-Za-z0-9_.+-]+)", log))):
+                  print(f"Missing runtime library: {lib}")
+              for marker in ("cannot open display", "failed to open display", "bwrap", "WebKit", "segmentation fault", "symbol lookup error", "Permission denied", "Address already in use", "No such file or directory", "profile", "OpenGL", "EGL", "MCP server"):
+                  if marker.lower() in log.lower():
+                      print(f"Startup log contains diagnostic class: {marker}")
+          DIAG
+            exit 1
+          fi
           python - <<'PY'
           import os
           import xml.etree.ElementTree as ET
@@ -55,8 +87,10 @@ jobs:
           path = Path(os.environ["ORCA_METADATA_TEST_DIR"]) / "synthetic-cube.3mf"
 
           def call(tool, **args):
-              result = c.await_job(c.call(tool, **args))
-              return result
+              result = c.call(tool, **args)
+              if isinstance(result, dict) and result.get("status") == "blocked_by_dialog":
+                  raise AssertionError(f"{tool}: unexpected dialog")
+              return c.await_job(result)
 
           def idle():
               result = c.call("app_wait", **{"for": "idle", "timeout_s": 30})
@@ -131,12 +165,11 @@ jobs:
           call("widget_set_value", target={"class": "wxTextCtrl", "index": 2}, value="Unsaved metadata control")
           leave_info()
           expect_dirty(True, "unsaved description")
-          try:
-              call("project_new")
-          except Exception as exc:
-              assert "unsaved" in str(exc).lower() or "discard_changes" in str(exc).lower(), "Unexpected project_new error"
-              print("PASS: new project refuses unsaved metadata without confirmation", flush=True)
-          else:
-              raise AssertionError("New project did not refuse unsaved metadata")
+          reply = c.call("project_new")
+          assert reply.get("status") == "blocked_by_dialog", "New project did not display a confirmation"
+          titles = [d.get("title", "") for d in reply.get("dialogs", [])]
+          assert any("unsaved changes" in title.lower() for title in titles), f"Unexpected dialog titles: {titles}"
+          print("PASS: new project prompts about unsaved metadata", flush=True)
           print("ALL METADATA GUI CHECKS PASSED", flush=True)
           PY
+          SH
