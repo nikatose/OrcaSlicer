@@ -1,0 +1,188 @@
+name: Verify updated metadata fix (18804, fork only)
+on:
+  push:
+    branches: [validate/model-metadata-18804-final]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build_linux:
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: ubuntu-24.04
+  unit_tests_linux:
+    needs: build_linux
+    uses: ./.github/workflows/unit_tests.yml
+    with:
+      os: ubuntu-24.04
+      artifact: ${{ github.sha }}-tests-linux-x86_64
+  gui:
+    needs: build_linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: OrcaSlicer_Linux_ubuntu_2404_V2.6.0-dev
+          path: ${{ runner.temp }}/metadata-app
+      - name: Extract AppImage as upstream MCP sweep does
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/metadata-app/OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.6.0-dev.AppImage"
+          test -f "$app"
+          chmod +x "$app"
+          "$app" --appimage-extract >/dev/null
+          test -x squashfs-root/AppRun
+          echo "ORCA_BIN=$PWD/squashfs-root/AppRun" >> "$GITHUB_ENV"
+      - name: Install upstream MCP sweep host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox xdotool dbus libopengl0 libgl1 libegl1 libgl1-mesa-dri libwebkit2gtk-4.1-0
+      # Match OrcaSlicer's official MCP sweep configuration on this disposable hosted runner.
+      - name: Configure hosted WebKitGTK runtime
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Exercise real metadata editor and save/reopen
+        shell: bash
+        run: |
+          dbus-run-session -- bash <<'SH'
+          set -euo pipefail
+          repo="$GITHUB_WORKSPACE"
+          app="$ORCA_BIN"
+          test -x "$app"
+          work="$RUNNER_TEMP/metadata-test"
+          mkdir -p "$work/home" "$work/config"
+          export HOME="$work/home"
+          export XDG_CONFIG_HOME="$work/config"
+          export ORCA_MCP_SESSION="$work/session.json"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export PYTHONPATH="$repo/tools/mcp"
+          export ORCA_METADATA_TEST_DIR="$work"
+          cd "$work"
+          trap 'python "$repo/tools/mcp/orca_mcp.py" stop >/dev/null 2>&1 || true' EXIT
+          if ! python "$repo/tools/mcp/orca_mcp.py" launch --xvfb --bin "$app" --datadir "$work/data" --timeout 180 >/dev/null; then
+            # Print only recognized diagnostic classes, never the app/session logs or token.
+            python - <<'DIAG'
+          from pathlib import Path
+          import os, re
+          for name in ("mcp-launch.log", "mcp-display.log"):
+              file = Path(os.environ["ORCA_METADATA_TEST_DIR"]) / "data" / name
+              if not file.exists():
+                  print(f"{name}: absent")
+                  continue
+              log = file.read_text(errors="replace")
+              print(f"{name}: {len(log)} characters")
+              for lib in sorted(set(re.findall(r"error while loading shared libraries: ([A-Za-z0-9_.+-]+)", log))):
+                  print(f"Missing runtime library: {lib}")
+              for marker in ("cannot open display", "failed to open display", "bwrap", "WebKit", "segmentation fault", "symbol lookup error", "Permission denied", "Address already in use", "No such file or directory", "profile", "OpenGL", "EGL", "MCP server"):
+                  if marker.lower() in log.lower():
+                      print(f"Startup log contains diagnostic class: {marker}")
+          DIAG
+            exit 1
+          fi
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          import zipfile
+          from pathlib import Path
+          from orca_mcp import session_client
+
+          c, _ = session_client()
+          path = Path(os.environ["ORCA_METADATA_TEST_DIR"]) / "synthetic-cube.3mf"
+
+          def call(tool, **args):
+              result = c.call(tool, **args)
+              if isinstance(result, dict) and result.get("status") == "blocked_by_dialog":
+                  raise AssertionError(f"{tool}: unexpected dialog")
+              return c.await_job(result)
+
+          def idle():
+              result = c.call("app_wait", **{"for": "idle", "timeout_s": 30})
+              assert result.get("satisfied"), "App did not become idle"
+
+          def expect_dirty(expected, label):
+              idle()
+              actual = c.call("app_state")["project"]["dirty"]
+              assert actual is expected, f"{label}: dirty={actual}, expected {expected}"
+              print(f"PASS: {label}: dirty={actual}", flush=True)
+
+          def edit_info():
+              call("view_set", tab="project")
+              idle()
+              call("widget_click", target={"web": "Edit Project Info"})
+              idle()
+
+          def leave_info():
+              call("widget_click", target={"label": "Return", "class": "Button"})
+              call("view_set", tab="prepare")
+              idle()
+
+          def verify_file(expected):
+              with zipfile.ZipFile(path) as archive:
+                  model = next(n for n in archive.namelist() if n.lower() == "3d/3dmodel.model")
+                  xml = ET.fromstring(archive.read(model))
+              metadata = {node.attrib.get("name"): node.text for node in xml.iter()
+                          if node.tag.rsplit("}", 1)[-1] == "metadata"}
+              for key, value in expected.items():
+                  assert metadata.get(key) == value, f"{key}: saved {metadata.get(key)!r}, expected {value!r}"
+              print("PASS: 3MF metadata: " + ", ".join(expected), flush=True)
+
+          call("object_add_primitive", shape="cube", silent=True)
+          call("project_save", path=str(path), overwrite=True)
+          assert path.is_file(), "Initial project was not saved"
+          expect_dirty(False, "new cube saved")
+
+          edit_info()
+          leave_info()
+          expect_dirty(False, "opening and closing editor does not dirty project")
+
+          fields = [
+              ("Designer", {"class": "wxTextCtrl", "index": 0}, "Synthetic Author"),
+              ("Title", {"class": "wxTextCtrl", "index": 1}, "Synthetic Model"),
+              ("License", {"class": "ComboBox", "index": 0}, "BY-SA"),
+              ("Description", {"class": "wxTextCtrl", "index": 2}, "Synthetic cube metadata check"),
+          ]
+          expected = {}
+          for name, target, value in fields:
+              edit_info()
+              call("widget_set_value", target=target, value=value)
+              leave_info()
+              expect_dirty(True, "edit " + name)
+              call("keyboard_press", keys="Ctrl+S")
+              expect_dirty(False, "save " + name)
+              expected[name] = value
+              verify_file(expected)
+
+          call("project_new")
+          call("project_open", path=str(path))
+          expect_dirty(False, "reopen saved cube")
+          edit_info()
+          _, chunks = c.call_with_text("widget_list", target="main", max_nodes=2000)
+          tree = "\n".join(chunks)
+          for name, value in expected.items():
+              assert value in tree, f"{name}: reopened editor did not show {value!r}"
+              print(f"PASS: reopened {name} visible", flush=True)
+          leave_info()
+          expect_dirty(False, "reopening editor leaves saved project clean")
+
+          edit_info()
+          call("widget_set_value", target={"class": "wxTextCtrl", "index": 2}, value="Unsaved metadata control")
+          leave_info()
+          expect_dirty(True, "unsaved description")
+          reply = c.call("project_new")
+          assert reply.get("status") == "blocked_by_dialog", "New project did not display a confirmation"
+          shown = c.call("app_state")["dialogs"]
+          assert len(shown) == 1 and shown[0].get("title") == "Orca Slicer - Save", "Wrong confirmation dialog"
+          assert "The current project has unsaved changes" in (shown[0].get("message") or ""), "Dialog did not warn about unsaved project"
+          print("PASS: new project prompts about unsaved metadata", flush=True)
+          call("dialog_answer", dialog={"title": "Orca Slicer - Save"}, button="Cancel")
+          c.await_job(reply)
+          expect_dirty(True, "Cancel keeps unsaved metadata")
+          verify_file(expected)
+          print("ALL METADATA GUI CHECKS PASSED", flush=True)
+          PY
+          SH
