@@ -1,0 +1,19 @@
+name: Validate model metadata on Linux
+on:
+  push:
+    branches:
+      - validate/model-metadata-dirty-18804-linux
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build_linux:
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: ubuntu-24.04
+  unit_tests_linux:
+    needs: build_linux
+    uses: ./.github/workflows/unit_tests.yml
+    with:
+      os: ubuntu-24.04
+      artifact: ${{ github.sha }}-tests-linux-x86_64
