@@ -1,8 +1,8 @@
-name: Validate cooling tool changes
+name: Baseline cooling regression (expected failure)
 on:
   push:
     branches:
-      - validate/indented-toolchange-cooling-18829
+      - validate/indented-toolchange-cooling-18829-baseline
 permissions:
   contents: read
   actions: read
